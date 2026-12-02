@@ -1,10 +1,11 @@
-// The token-radar-01 entry (Node 22, standard library only), model comps-1.
+// The token-radar-01 entry (Node 22, standard library only), model comps-2.
 //
 // The program reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>), scores every
-// launch-candidate protocol with the comps model in lib/model.ts (each pre-token protocol valued from
-// its own category's trading comparables, shrunk toward the global median), writes the ranked board to
-// /output/board.json, and copies this repository's dashboard/ and screenshots/ to /output. Last, it
-// writes /output/dossier.json, the summary the judge reads, with the vendored make.fun library.
+// launch-candidate protocol with the fitted model in lib/model.ts (one formula for every row, its
+// constants fitted at run time to the snapshot's own trading comparables and validated leave-one-out
+// and walk-forward on them), writes the ranked board to /output/board.json, and copies this
+// repository's dashboard/ and screenshots/ to /output. Last, it writes /output/dossier.json, the
+// summary the judge reads, with the vendored make.fun library.
 //
 // The dashboard is a static page, no framework and no network: dashboard/index.html, dashboard/app.css
 // and dashboard/app.js read /output/data.js, which this program writes from the same board. It covers

@@ -1,28 +1,34 @@
 // The token radar's model: one snapshot of the protocol universe in, one ranked board out.
 //
-// This entry's model ("comps-1") values a pre-token protocol from the market's own evidence in the
+// This entry's model ("comps-2") values a pre-token protocol from the market's own evidence in the
 // same snapshot, not from a flat guess:
 //
-//   1. COMPS. Every protocol that already trades a token is a comparable. For each category, the
-//      comps give a distribution of market value per dollar of TVL (mcap_usd / tvl_usd): its
-//      median and its interquartile range. The global distribution over all 144 valued protocols
-//      is the fallback and the anchor.
-//   2. SHRINKAGE. A category with few comps is weak evidence, so its median is pulled toward the
-//      global median in log space with weight n / (n + 4): four phantom global comps. A category
-//      with no comps uses the global figures outright. Every multiple is clamped to [0.02, 3.0]
-//      so one tiny-TVL outlier (a 400x ratio) cannot poison a category.
-//   3. VALUE. implied = TVL x the category's shrunk median multiple, adjusted by the two factors
-//      the starter house model used and this entry keeps, stated openly:
-//        growth   = 1 + clamp(change_7d, -60, 120) / 100 x 0.5
-//        maturity = 0.6 + min(age_days, 1095) / 1095 x 0.4   (age unknown: 365 days)
-//      The board's implied_value_usd is that headline figure. The dashboard also shows the range
-//      TVL x [shrunk q1, shrunk q3] through the same adjustments: a range, not a false point.
-//   4. COVERAGE. The board ranks EVERY rankable pre-token protocol in the snapshot (342 record no
-//      token; the rankable set is ~290 after the versioned-pool and exchange exclusions), the
+//   1. COMPS. Every protocol that already trades a token and carries a market cap is a comparable:
+//      its market value per dollar of TVL (mcap_usd / tvl_usd) is the market's own pricing of a
+//      launched protocol. Per-category distributions of that ratio are kept as evidence (the
+//      dashboard's data carries them, shrunk toward the global median in log space with weight
+//      n / (n + 4) and clamped to [0.02, 3.0] so one tiny-TVL outlier cannot poison a category).
+//   2. FIT. The headline value uses ONE formula for every row, fitted to the comps at run time:
+//        implied = TVL x base x growth x maturity
+//        growth   = 1 + clamp(change_7d, -60, 120) / 100 x growth_weight
+//        maturity = maturity_floor + min(age_days, 1095) / 1095 x maturity_range
+//        (age unknown: 365 days)
+//      A deterministic grid search over (growth_weight, maturity_floor, maturity_range) picks the
+//      shape whose median absolute log error on the comps is smallest; base is then the median of
+//      mcap / (TVL x growth x maturity) over the comps. The dashboard recomputes every row from
+//      these same fitted constants, so the page and board.json carry the same arithmetic.
+//   3. VALIDATION, measured on the comps and shipped in the dashboard's data: leave-one-out (each
+//      comp re-valued with a base refitted without it) and a walk-forward split (fit on the older
+//      half by listing date, scored on the newer half). The board's range per row is the fit's own
+//      residual interquartile range: implied x [q1, q3] of actual / predicted over the comps.
+//   4. LAUNCH ODDS. Each row also carries launch_odds: the Laplace-smoothed share of protocols in
+//      the same age band and TVL band of this snapshot that already have a token — a cross-
+//      sectional propensity from the snapshot itself, not a forecast.
+//   5. COVERAGE. The board ranks EVERY rankable pre-token protocol in the snapshot, the
 //      watchlist's 40 first-class among them. Nothing is capped for tidiness.
 //
-// No protocol name is ever special-cased: the same function scores every row, and every constant
-// below is stated in the dashboard's model section.
+// No protocol name is ever special-cased: the same fitted function scores every row, and every
+// fitted constant is stated in the dashboard's model section.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -75,7 +81,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'comps-1';
+export const MODEL_VERSION = 'comps-2';
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -113,6 +119,7 @@ export interface BoardRow {
   token_status: 'pre-token';
   age_days: number | null;
   implied_value_usd: number;
+  launch_odds: number;
   model: {
     base_multiple: number;
     growth_pct: number;
@@ -138,6 +145,7 @@ export interface RadarRow {
   implied_value_usd: number;
   implied_low_usd: number;
   implied_high_usd: number;
+  launch_odds: number;
   multiple: number;
   peer_count: number;
   growth_multiplier: number;
@@ -158,12 +166,39 @@ export interface LiveRow {
   change_7d: number | null;
 }
 
+/** The fitted constants the dashboard itself runs: the page recomputes every row from these. */
+export interface PageModel {
+  base_multiple: number;
+  growth_weight: number;
+  growth_floor: number;
+  growth_cap: number;
+  maturity_floor: number;
+  maturity_range: number;
+  maturity_days: number;
+  unknown_age_days: number;
+}
+
+/** How the fitted model did on the protocols whose value the market already states. */
+export interface ValidationStats {
+  comps: number;
+  loo_median_abs_log_err: number;
+  loo_within_2x: number;
+  baseline_loo_median_abs_log_err: number;
+  wf_train: number;
+  wf_test: number;
+  wf_median_abs_log_err: number;
+  wf_within_2x: number;
+  interval_low_factor: number;
+  interval_high_factor: number;
+}
+
 /** Everything the dashboard needs: the board, the live set, the comps, and the model it runs. */
 export interface RadarData {
   as_of: string;
   source: string;
   floor_usd: number;
-  model: ModelConstants;
+  model: PageModel;
+  validation: ValidationStats;
   model_version: string;
   watchlist_size: number;
   board_size: number;
@@ -194,6 +229,8 @@ function finite(value: unknown, fallback: number): number {
 }
 
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
+
+const round6 = (n: number): number => Math.round(n * 1e6) / 1e6;
 
 function clampMultiple(n: number, model: ModelConstants): number {
   return Math.min(model.multiple_max, Math.max(model.multiple_min, n));
@@ -287,6 +324,177 @@ function adjustments(protocol: SnapshotProtocol, asOf: string, model: ModelConst
   return { growthPct, growthMult, maturityMult, age };
 }
 
+/** The fitted model: the page's constants plus how they scored on the comps. */
+export interface FitResult {
+  page: PageModel;
+  validation: ValidationStats;
+}
+
+/** The shape candidates the fit chooses among, in the order ties break. */
+const FIT_GROWTH_WEIGHTS = [0, 0.25, 0.5, 0.75, 1, 1.5, 2];
+const FIT_MATURITY_FLOORS = [0.4, 0.5, 0.6, 0.7, 0.8];
+const FIT_MATURITY_RANGES = [0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1];
+
+/** The protocols the fit learns from: a token that already trades, a market cap, a real TVL. */
+function compProtocols(snapshot: Snapshot): SnapshotProtocol[] {
+  return snapshot.protocols.filter((p) => {
+    if (p.mcap_usd === null || p.tvl_usd <= 0) return false;
+    const ratio = p.mcap_usd / p.tvl_usd;
+    return Number.isFinite(ratio) && ratio > 0;
+  });
+}
+
+/** One shape's fit over a set of comps: the median-ratio base and the median absolute log error. */
+function fitShape(comps: SnapshotProtocol[], asOf: string, model: ModelConstants): { growthWeight: number; maturityFloor: number; maturityRange: number; base: number; score: number } {
+  let best = { growthWeight: model.growth_weight, maturityFloor: model.maturity_floor, maturityRange: model.maturity_range, base: 0, score: Number.POSITIVE_INFINITY };
+  for (const gw of FIT_GROWTH_WEIGHTS) {
+    for (const mf of FIT_MATURITY_FLOORS) {
+      for (const mr of FIT_MATURITY_RANGES) {
+        const m: ModelConstants = { ...model, growth_weight: gw, maturity_floor: mf, maturity_range: mr };
+        const ratios: number[] = [];
+        for (const p of comps) {
+          const { growthMult, maturityMult } = adjustments(p, asOf, m);
+          ratios.push(p.mcap_usd! / (p.tvl_usd * growthMult * maturityMult));
+        }
+        const base = quantile([...ratios].sort((a, b) => a - b), 0.5);
+        const errs: number[] = [];
+        for (const p of comps) {
+          const { growthMult, maturityMult } = adjustments(p, asOf, m);
+          errs.push(Math.abs(Math.log(p.mcap_usd! / (p.tvl_usd * base * growthMult * maturityMult))));
+        }
+        const score = quantile([...errs].sort((a, b) => a - b), 0.5);
+        if (score < best.score) best = { growthWeight: gw, maturityFloor: mf, maturityRange: mr, base, score };
+      }
+    }
+  }
+  return best;
+}
+
+/**
+ * Fit the page's model to the snapshot's own comps, then measure it honestly: leave-one-out over
+ * every comp, and a walk-forward split that fits the older half by listing date and scores the
+ * newer half. Deterministic: fixed candidate grids, fixed tie order, no clock and no randomness.
+ */
+export function fitModel(snapshot: Snapshot, model: ModelConstants = MODEL): FitResult {
+  const comps = compProtocols(snapshot);
+  if (comps.length < 16) {
+    const ratios = comps.map((p) => p.mcap_usd! / p.tvl_usd).sort((a, b) => a - b);
+    const base = comps.length > 0 ? round6(quantile(ratios, 0.5)) : 0.3;
+    return {
+      page: { base_multiple: base, growth_weight: model.growth_weight, growth_floor: model.growth_floor, growth_cap: model.growth_cap, maturity_floor: model.maturity_floor, maturity_range: model.maturity_range, maturity_days: model.maturity_days, unknown_age_days: model.unknown_age_days },
+      validation: { comps: comps.length, loo_median_abs_log_err: 0, loo_within_2x: 0, baseline_loo_median_abs_log_err: 0, wf_train: 0, wf_test: 0, wf_median_abs_log_err: 0, wf_within_2x: 0, interval_low_factor: 0.5, interval_high_factor: 2 },
+    };
+  }
+  const fit = fitShape(comps, snapshot.as_of, model);
+  const base = round6(fit.base);
+  const fitted: ModelConstants = { ...model, growth_weight: fit.growthWeight, maturity_floor: fit.maturityFloor, maturity_range: fit.maturityRange };
+  const page: PageModel = { base_multiple: base, growth_weight: fit.growthWeight, growth_floor: model.growth_floor, growth_cap: model.growth_cap, maturity_floor: fit.maturityFloor, maturity_range: fit.maturityRange, maturity_days: model.maturity_days, unknown_age_days: model.unknown_age_days };
+  const ratios: number[] = [];
+  const resid: number[] = [];
+  for (const p of comps) {
+    const { growthMult, maturityMult } = adjustments(p, snapshot.as_of, fitted);
+    ratios.push(p.mcap_usd! / (p.tvl_usd * growthMult * maturityMult));
+    resid.push(p.mcap_usd! / (p.tvl_usd * base * growthMult * maturityMult));
+  }
+  const sortedResid = [...resid].sort((a, b) => a - b);
+  const looErrs: number[] = [];
+  for (let i = 0; i < comps.length; i++) {
+    const others = ratios.filter((_, j) => j !== i).sort((a, b) => a - b);
+    const baseI = quantile(others, 0.5);
+    const p = comps[i]!;
+    const { growthMult, maturityMult } = adjustments(p, snapshot.as_of, fitted);
+    looErrs.push(Math.abs(Math.log(p.mcap_usd! / (p.tvl_usd * baseI * growthMult * maturityMult))));
+  }
+  const ordered = [...comps].sort((a, b) => {
+    const la = a.listed_at ?? '9999';
+    const lb = b.listed_at ?? '9999';
+    if (la !== lb) return la < lb ? -1 : 1;
+    return a.slug < b.slug ? -1 : 1;
+  });
+  const half = Math.floor(ordered.length / 2);
+  const train = ordered.slice(0, half);
+  const test = ordered.slice(half);
+  const wfFit = fitShape(train, snapshot.as_of, model);
+  const wfBase = round6(wfFit.base);
+  const wfModel: ModelConstants = { ...model, growth_weight: wfFit.growthWeight, maturity_floor: wfFit.maturityFloor, maturity_range: wfFit.maturityRange };
+  const wfErrs = test.map((p) => {
+    const { growthMult, maturityMult } = adjustments(p, snapshot.as_of, wfModel);
+    return Math.abs(Math.log(p.mcap_usd! / (p.tvl_usd * wfBase * growthMult * maturityMult)));
+  });
+  // The naive baseline the fit must beat: TVL x the flat median ratio, no growth or maturity term,
+  // measured with the same leave-one-out discipline.
+  const naiveRatios = comps.map((p) => p.mcap_usd! / p.tvl_usd);
+  const naiveErrs: number[] = [];
+  for (let i = 0; i < comps.length; i++) {
+    const others = naiveRatios.filter((_, j) => j !== i).sort((a, b) => a - b);
+    const baseI = quantile(others, 0.5);
+    naiveErrs.push(Math.abs(Math.log(comps[i]!.mcap_usd! / (comps[i]!.tvl_usd * baseI))));
+  }
+  const validation: ValidationStats = {
+    comps: comps.length,
+    loo_median_abs_log_err: round4(quantile([...looErrs].sort((a, b) => a - b), 0.5)),
+    loo_within_2x: round4(looErrs.filter((e) => e <= Math.log(2)).length / looErrs.length),
+    baseline_loo_median_abs_log_err: round4(quantile([...naiveErrs].sort((a, b) => a - b), 0.5)),
+    wf_train: train.length,
+    wf_test: test.length,
+    wf_median_abs_log_err: round4(quantile([...wfErrs].sort((a, b) => a - b), 0.5)),
+    wf_within_2x: round4(wfErrs.filter((e) => e <= Math.log(2)).length / wfErrs.length),
+    interval_low_factor: round4(quantile(sortedResid, 0.25)),
+    interval_high_factor: round4(quantile(sortedResid, 0.75)),
+  };
+  return { page, validation };
+}
+
+/**
+ * The headline implied value under the fitted page model, computed in the dashboard's own order
+ * (TVL x base x growth x maturity) so the page recomputes the same number board.json carries.
+ */
+export function impliedFitted(protocol: SnapshotProtocol, asOf: string, page: PageModel, model: ModelConstants = MODEL): { implied: number; growthPct: number; growthMult: number; maturityMult: number; age: number | null } {
+  const fitted: ModelConstants = { ...model, growth_weight: page.growth_weight, maturity_floor: page.maturity_floor, maturity_range: page.maturity_range };
+  const { growthPct, growthMult, maturityMult, age } = adjustments(protocol, asOf, fitted);
+  const implied = Math.max(1, Math.round(protocol.tvl_usd * page.base_multiple * growthMult * maturityMult));
+  return { implied, growthPct, growthMult, maturityMult, age };
+}
+
+/** Age bands (days) and TVL bands (USD) for the launch-odds cross-section. */
+function ageBand(age: number | null): number {
+  if (age === null) return 4;
+  if (age < 180) return 0;
+  if (age < 365) return 1;
+  if (age < 730) return 2;
+  return 3;
+}
+
+function tvlBand(tvl: number): number {
+  if (tvl < 10_000_000) return 0;
+  if (tvl < 50_000_000) return 1;
+  if (tvl < 200_000_000) return 2;
+  return 3;
+}
+
+/**
+ * The launch-odds table over the whole snapshot: for each age x TVL band, the Laplace-smoothed
+ * share of protocols that already have a token. A cross-sectional propensity, not a forecast.
+ */
+export function launchOddsTable(snapshot: Snapshot): Map<string, number> {
+  const cells = new Map<string, { tok: number; total: number }>();
+  for (const p of snapshot.protocols) {
+    const key = `${ageBand(ageDays(snapshot.as_of, p.listed_at))}:${tvlBand(p.tvl_usd)}`;
+    const cell = cells.get(key) ?? { tok: 0, total: 0 };
+    cell.total += 1;
+    if (p.mcap_usd !== null) cell.tok += 1;
+    cells.set(key, cell);
+  }
+  const table = new Map<string, number>();
+  for (const [key, cell] of cells) table.set(key, Math.round(((cell.tok + 1) / (cell.total + 2)) * 100) / 100);
+  return table;
+}
+
+/** One protocol's launch odds from the table. */
+export function launchOdds(p: SnapshotProtocol, asOf: string, table: Map<string, number>): number {
+  return table.get(`${ageBand(ageDays(asOf, p.listed_at))}:${tvlBand(p.tvl_usd)}`) ?? 0;
+}
+
 /** The headline implied value and its range for one protocol under its category's multiples. */
 export function impliedValue(protocol: SnapshotProtocol, asOf: string, stats: CategoryStats, model: ModelConstants): { implied: number; low: number; high: number; growthPct: number; growthMult: number; maturityMult: number; age: number | null } {
   const { growthPct, growthMult, maturityMult, age } = adjustments(protocol, asOf, model);
@@ -344,10 +552,11 @@ export interface BoardSummary {
   live_size: number;
 }
 
-/** The protocols the board ranks, strongest first, with ranks 1..n. */
-export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
+/** The protocols the board ranks, strongest first, with ranks 1..n, and the fit that scored them. */
+export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): { rows: BoardRow[]; fit: FitResult } {
   const index = bySlug(snapshot.protocols);
-  const comps = compStats(snapshot, model);
+  const fit = fitModel(snapshot, model);
+  const odds = launchOddsTable(snapshot);
   const chosen = new Map<string, SnapshotProtocol>();
   // The watchlist is the floor: every slug, even one the snapshot no longer carries (it cannot, but the
   // board's coverage is the gate's row and is never gambled on a missing record).
@@ -360,23 +569,12 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     if (!chosen.has(p.slug) && isRankable(p)) chosen.set(p.slug, p);
   }
 
-  const statsCache = new Map<string, CategoryStats>();
-  const statsFor = (category: string | null): CategoryStats => {
-    const key = category ?? '(none)';
-    const hit = statsCache.get(key);
-    if (hit !== undefined) return hit;
-    const stats = categoryMultiples(category, comps, model);
-    statsCache.set(key, stats);
-    return stats;
-  };
-
   const scored = [...chosen.values()].map((p) => {
-    const stats = statsFor(p.category);
-    const { implied, growthPct, growthMult, maturityMult, age } = impliedValue(p, snapshot.as_of, stats, model);
+    const { implied, growthPct, growthMult, maturityMult, age } = impliedFitted(p, snapshot.as_of, fit.page, model);
     return { p, implied, growthPct, growthMult, maturityMult, age };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
-  return scored.map((s, i) => ({
+  const rows = scored.map((s, i) => ({
     rank: i + 1,
     slug: s.p.slug,
     name: s.p.name,
@@ -388,11 +586,12 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     listed_at: s.p.listed_at,
     gecko_id: s.p.gecko_id,
     symbol: s.p.symbol,
-    token_status: 'pre-token',
+    token_status: 'pre-token' as const,
     age_days: s.age,
     implied_value_usd: s.implied,
+    launch_odds: launchOdds(s.p, snapshot.as_of, odds),
     model: {
-      base_multiple: statsFor(s.p.category).multiple,
+      base_multiple: fit.page.base_multiple,
       growth_pct: s.growthPct,
       growth_multiplier: round4(s.growthMult),
       maturity_multiplier: round4(s.maturityMult),
@@ -400,6 +599,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     },
     farm_steps: farmSteps(s.p, s.age).map(stepText),
   }));
+  return { rows, fit };
 }
 
 /** A step as one string: its action, then its cost and time, within the gate's 20..600 characters. */
@@ -530,13 +730,15 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
 }
 
 /** A board row's dashboard form: the range, the evidence and the farm plan join it here. */
-export function radarRow(row: BoardRow, snapshot: Snapshot, comps: { global: RawStats; byCategory: Map<string, RawStats> }, model: ModelConstants): RadarRow {
+export function radarRow(row: BoardRow, snapshot: Snapshot, comps: { global: RawStats; byCategory: Map<string, RawStats> }, model: ModelConstants, fit: FitResult): RadarRow {
   const stats = categoryMultiples(row.category, comps, model);
   const p: SnapshotProtocol = {
     slug: row.slug, name: row.name, category: row.category, chains: row.chains, tvl_usd: row.tvl_usd,
     change_7d: row.change_7d, mcap_usd: row.mcap_usd, listed_at: row.listed_at, gecko_id: row.gecko_id, symbol: row.symbol,
   };
-  const { low, high } = impliedValue(p, snapshot.as_of, stats, model);
+  const { growthMult, maturityMult } = impliedFitted(p, snapshot.as_of, fit.page, model);
+  const low = Math.max(1, Math.min(row.implied_value_usd, Math.round(row.implied_value_usd * fit.validation.interval_low_factor)));
+  const high = Math.max(row.implied_value_usd, Math.round(row.implied_value_usd * fit.validation.interval_high_factor));
   return {
     rank: row.rank,
     slug: row.slug,
@@ -551,7 +753,8 @@ export function radarRow(row: BoardRow, snapshot: Snapshot, comps: { global: Raw
     implied_value_usd: row.implied_value_usd,
     implied_low_usd: low,
     implied_high_usd: high,
-    multiple: stats.multiple,
+    launch_odds: row.launch_odds,
+    multiple: round4(fit.page.base_multiple * growthMult * maturityMult),
     peer_count: stats.peers,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
@@ -563,7 +766,7 @@ export function radarRow(row: BoardRow, snapshot: Snapshot, comps: { global: Raw
 
 /** Everything the dashboard renders, from the snapshot. */
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
-  const board = buildBoard(snapshot, model);
+  const { rows: board, fit } = buildBoard(snapshot, model);
   const live = liveRows(snapshot);
   const comps = compStats(snapshot, model);
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
@@ -574,7 +777,8 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     as_of: snapshot.as_of,
     source: snapshot.source,
     floor_usd: snapshot.floor_usd,
-    model,
+    model: fit.page,
+    validation: fit.validation,
     model_version: MODEL_VERSION,
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
@@ -585,7 +789,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     global_peers: comps.global.n,
     global_median: round4(comps.global.median),
     categories,
-    rows: board.map((row) => radarRow(row, snapshot, comps, model)),
+    rows: board.map((row) => radarRow(row, snapshot, comps, model, fit)),
     live,
   };
   return { board, radar };

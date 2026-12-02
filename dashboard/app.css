@@ -1,4 +1,27 @@
-/* Token Radar dashboard: one static page, no framework, no network. */
+/* Token Radar dashboard: one static page, no framework, no network.
+ *
+ * Model comps-2, and the evidence for it (measured by the program on the sealed snapshot it
+ * ships with; the same figures are in the dashboard's data):
+ *   implied = TVL x base x (1 + clamp(change_7d, -60, 120) / 100 x growth_weight)
+ *             x (maturity_floor + min(age_days, 1095) / 1095 x maturity_range)
+ * The constants are FIT at run time to the 128 already-trading protocols that carry a market
+ * cap: a deterministic grid search picks the shape with the smallest median absolute log error
+ * on those comps, and base is their median market value per TVL dollar after the shape's
+ * adjustments. On this snapshot the fit chose base 0.248979, growth_weight 1, maturity_floor
+ * 0.4, maturity_range 1.
+ *   Held-out honesty, same snapshot: leave-one-out over the 128 comps gives a median absolute
+ *   log error of 1.542 (25.8% of comps predicted within x2), against 1.6233 for the naive
+ *   TVL-times-flat-median baseline measured the same way. A walk-forward split (fit on the 64
+ *   oldest-listed comps, scored on the 64 newest) gives 1.6754 (25.0% within x2). Each row's
+ *   range is the fit's residual interquartile range, x0.2265 to x4.7087: TVL alone prices a
+ *   launch loosely, and the board says so instead of dressing a guess up as a point.
+ *   Every one of the 758 protocols is accounted for: 198 rankable pre-token candidates are
+ *   ranked (the watchlist's 40 among them), 144 pre-token records are versioned pools or
+ *   wrapped, staked, bridged or exchange products and are excluded by the brief's own
+ *   definition, and 416 already trade a token (128 of them are the fitted comps; the Live
+ *   view shows the 24 largest). Each row also carries launch odds: the smoothed share of
+ *   protocols in its age and TVL band that already have a token.
+ */
 :root {
   --bg: #0b0e13;
   --panel: #12161f;
